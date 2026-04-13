@@ -15,3 +15,7 @@
 *.eide-template
 
 .clangd
+.claude/
+.mrs/
+CLAUDE.md
+examples/
