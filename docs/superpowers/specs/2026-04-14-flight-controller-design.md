@@ -8,133 +8,134 @@
 
 ## 1. 概述
 
-为 CH32V307 设计一款四旋翼飞控，支持上位机通过 USART 串口发送控制指令，使用 QMI8658A IMU + QMC7983 磁力计进行姿态感知，Madgwick 算法融合姿态，级联 PID 控制，DSHOT300 协议驱动四路无刷电调。
+为 CH32V307 设计一款硬件无关的四旋翼飞控核心库。飞控本身不包含任何驱动代码，只定义数据接口，由外部平台代码负责读取传感器、输出电机指令。飞控核心接收 IMU 和磁力计数据，通过 Madgwick 算法融合姿态，级联 PID 计算控制量，输出四路电机指令值。
+
+**设计原则：飞控核心 = 纯算法，无硬件依赖，可在任何平台（包括 PC SITL）运行。**
 
 ---
 
-## 2. 整体架构
-
-采用 FreeRTOS 多任务分层架构，按实时性要求分配优先级，任务间通过 Queue 传递数据，无共享内存。
+## 2. 系统边界
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                   CH32V307 飞控                      │
-│                                                     │
-│  ┌──────────┐    ┌──────────┐    ┌───────────────┐  │
-│  │ IMU Task │    │ MAG Task │    │  COMM Task    │  │
-│  │  1kHz    │    │  100Hz   │    │  异步串口      │  │
-│  │QMI8658A  │    │ QMC7983  │    │  USART + DMA  │  │
-│  └────┬─────┘    └────┬─────┘    └──────┬────────┘  │
-│       │ Queue         │ Queue           │ Queue     │
-│  ┌────▼──────────────▼─────┐    ┌──────▼────────┐  │
-│  │    AHRS Task (1kHz)     │    │  CMD Buffer   │  │
-│  │  Madgwick 姿态融合       │◄───│  上位机指令    │  │
-│  │  roll/pitch/yaw         │    └───────────────┘  │
-│  └────────────┬────────────┘                        │
-│               │ Queue                               │
-│  ┌────────────▼────────────┐                        │
-│  │    PID Task (500Hz)     │                        │
-│  │  角速度环 + 角度环        │                        │
-│  └────────────┬────────────┘                        │
-│               │ Queue                               │
-│  ┌────────────▼────────────┐                        │
-│  │   DSHOT Task (500Hz)    │                        │
-│  │  4路 DSHOT300 via TIM   │                        │
-│  └─────────────────────────┘                        │
-└─────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────┐
+│                    外部平台（硬件相关）                    │
+│                                                         │
+│  读 QMI8658A → imu_data_t ──────────────────────┐       │
+│  读 QMC7983  → mag_data_t ──────────────────────┤       │
+│  串口接收    → cmd_t      ──────────────────────┤       │
+│                                                 ▼       │
+│              ┌──────────────────────────────────────┐   │
+│              │         飞控核心（硬件无关）            │   │
+│              │                                      │   │
+│              │  fc_update(imu, mag, cmd, dt)        │   │
+│              │    → Madgwick 姿态融合                │   │
+│              │    → 级联 PID                        │   │
+│              │    → X型混控                         │   │
+│              │    → motor_cmd_t                     │   │
+│              └──────────────────┬───────────────────┘   │
+│                                 │ motor_cmd_t            │
+│  DSHOT300 输出 ←────────────────┘                       │
+│  串口发送遥测  ←── attitude_t (fc_get_attitude())        │
+└─────────────────────────────────────────────────────────┘
 ```
-
-### 任务优先级
-
-| 任务 | 优先级 | 频率 | 触发方式 |
-|------|--------|------|----------|
-| IMU Task | 6（最高） | 1kHz | QMI8658A DRDY 中断 → Semaphore |
-| AHRS Task | 5 | 1kHz | IMU Queue 驱动 |
-| PID Task | 4 | 500Hz | 定时器 Semaphore |
-| DSHOT Task | 4 | 500Hz | PID Queue 驱动 |
-| MAG Task | 3 | 100Hz | vTaskDelay |
-| COMM Task | 2 | 异步 | USART DMA 中断 |
 
 ---
 
-## 3. 数据结构与接口
+## 3. 飞控核心接口
 
-任务间通过 FreeRTOS Queue 传递结构体，零共享内存。
+### 3.1 数据类型（`fc_types.h`）
 
 ```c
-/* IMU 原始数据 */
+/* IMU 原始数据，由外部填充 */
 typedef struct {
     float gyro[3];        /* rad/s, XYZ */
     float accel[3];       /* m/s², XYZ */
     uint32_t timestamp_us;
 } imu_data_t;
 
-/* 磁力计数据 */
+/* 磁力计数据，由外部填充 */
 typedef struct {
     float mag[3];         /* uT, XYZ */
+    uint8_t updated;      /* 1=本帧有新数据 */
 } mag_data_t;
 
-/* 姿态解算输出 */
+/* 上位机指令，由外部填充 */
 typedef struct {
-    float roll, pitch, yaw;  /* 欧拉角, rad */
-    float q[4];              /* 四元数 */
-} attitude_t;
-
-/* 上位机指令 */
-typedef struct {
-    float roll_sp, pitch_sp, yaw_rate_sp;  /* 设定点, rad / rad/s */
-    float throttle;                         /* 油门 0.0~1.0 */
-    uint8_t armed;                          /* 解锁标志 */
+    float roll_sp;        /* rad */
+    float pitch_sp;       /* rad */
+    float yaw_rate_sp;    /* rad/s */
+    float throttle;       /* 0.0~1.0 */
+    uint8_t armed;        /* 0=锁定, 1=解锁 */
 } cmd_t;
 
-/* PID 输出 → DSHOT */
+/* 姿态输出，供外部读取遥测 */
 typedef struct {
-    uint16_t motor[4];    /* DSHOT 指令值 48~2047 */
+    float roll, pitch, yaw;  /* 欧拉角, rad */
+    float q[4];              /* 四元数 [w,x,y,z] */
+} attitude_t;
+
+/* 电机指令输出，由外部转换为 DSHOT/PWM */
+typedef struct {
+    uint16_t motor[4];    /* 归一化值 0~1000，外部映射到具体协议范围 */
 } motor_cmd_t;
 ```
 
-### Queue 配置
+### 3.2 核心 API（`fc_core.h`）
 
-| Queue | 深度 | 说明 |
-|-------|------|------|
-| `q_imu` | 2 | IMU→AHRS |
-| `q_mag` | 2 | MAG→AHRS |
-| `q_attitude` | 2 | AHRS→PID |
-| `q_cmd` | 4 | COMM→PID，允许缓冲 |
-| `q_motor` | 2 | PID→DSHOT |
+```c
+/* 初始化飞控，设置 Madgwick beta 和 PID 参数 */
+void fc_init(const fc_config_t *cfg);
+
+/* 每个控制周期调用一次，dt 单位秒 */
+/* 输入：最新传感器数据和指令；输出：电机指令 */
+void fc_update(const imu_data_t *imu,
+               const mag_data_t *mag,
+               const cmd_t *cmd,
+               float dt,
+               motor_cmd_t *out);
+
+/* 读取当前姿态（供遥测使用） */
+void fc_get_attitude(attitude_t *att);
+```
+
+### 3.3 配置参数（`fc_config_t`）
+
+```c
+typedef struct {
+    float madgwick_beta;      /* 融合增益，默认 0.1 */
+    float pid_roll_kp, pid_roll_ki, pid_roll_kd;
+    float pid_pitch_kp, pid_pitch_ki, pid_pitch_kd;
+    float pid_yaw_kp, pid_yaw_ki, pid_yaw_kd;
+    float pid_rate_kp, pid_rate_ki, pid_rate_kd;  /* 内环共用 */
+} fc_config_t;
+```
 
 ---
 
-## 4. 关键模块实现
+## 4. 内部算法
 
-### 4.1 IMU 驱动（QMI8658A）
+### 4.1 Madgwick 姿态融合（`madgwick.c`）
 
-- 复用 `examples/IIC_Sensor/` 现有驱动
-- 配置 ODR 1kHz，DRDY 引脚接 EXTI
-- 中断里释放 Binary Semaphore 唤醒 IMU Task
+- 每帧执行一次，dt 由调用方传入
+- `mag.updated == 1` 时使用 9 轴融合，否则退化为 6 轴
+- 内部维护四元数状态，输出转换为欧拉角
 
-### 4.2 Madgwick 姿态融合
+### 4.2 级联 PID（`pid.c` + `fc_core.c`）
 
-- 每 1ms 执行一次，dt = 0.001s
-- 磁力计 100Hz 更新，有新数据时融合，否则仅用 gyro+accel
-- beta 参数初始值 0.1，可通过串口在线调参
-- 输出四元数，转换欧拉角供 PID 使用
-
-### 4.3 级联 PID
-
-外环（角度环，500Hz）：
+外环（角度环）：
 ```
 误差 = angle_sp - angle_measured
-输出 = 角速度设定点
+输出 = 角速度设定点（限幅后送内环）
 ```
 
-内环（角速度环，500Hz）：
+内环（角速度环）：
 ```
 误差 = gyro_sp - gyro_measured
-输出 = 电机混控输入
+输出 = 各轴控制量
 ```
 
-四旋翼 X 型混控：
+### 4.3 X 型四旋翼混控（`mixer.c`）
+
 ```
 M1(左前) = throttle + pitch - roll + yaw
 M2(右前) = throttle + pitch + roll - yaw
@@ -142,27 +143,7 @@ M3(右后) = throttle - pitch + roll + yaw
 M4(左后) = throttle - pitch - roll - yaw
 ```
 
-### 4.4 DSHOT300 输出
-
-- 位率 300kbps，每帧 16bit（11bit 指令 + 1bit 遥测请求 + 4bit CRC）
-- TIM1 CH1~CH4 + DMA 输出，4路电机并行，CPU 零占用
-- 指令范围：48（最低油门）~ 2047（最高油门），0~47 为特殊指令
-
-### 4.5 串口通信协议
-
-帧格式：
-```
-[0xAA][0x55][LEN][TYPE][PAYLOAD...][CRC8]
-```
-
-| TYPE | 方向 | 内容 |
-|------|------|------|
-| 0x01 | 上行 | `cmd_t`（解锁/油门/姿态设定点） |
-| 0x02 | 下行 | `attitude_t` + 电机指令（遥测，10Hz） |
-
-- RX：USART DMA + 空闲中断接收
-- TX：USART DMA 发送
-- COMM Task 不阻塞控制环路
+输出限幅到 [0, 1000]，`armed == 0` 时强制输出 0。
 
 ---
 
@@ -170,44 +151,32 @@ M4(左后) = throttle - pitch - roll - yaw
 
 ```
 User/
-├── main.c              ← 任务创建、系统初始化
-├── fc_types.h          ← 所有共享数据结构
-├── fc_queues.h         ← 全局 Queue 句柄声明
-├── imu_task.c/h        ← QMI8658A 读取 + Semaphore 触发
-├── mag_task.c/h        ← QMC7983 读取
-├── ahrs_task.c/h       ← Madgwick 融合主循环
-├── madgwick.c/h        ← 纯算法，无硬件依赖
-├── pid_task.c/h        ← 级联 PID + 混控
-├── pid.c/h             ← 通用 PID 控制器
-├── dshot_task.c/h      ← DSHOT300 帧生成 + TIM/DMA 输出
-└── comm_task.c/h       ← 串口帧收发 + 协议解析
+├── fc_types.h       ← 所有数据结构定义
+├── fc_core.c/h      ← fc_init(), fc_update(), fc_get_attitude()
+├── madgwick.c/h     ← Madgwick 9轴/6轴融合算法
+├── pid.c/h          ← 通用 PID 控制器（无状态结构体）
+└── mixer.c/h        ← X型四旋翼混控
+```
+
+外部平台代码（不属于飞控核心，由用户自行实现）：
+```
+User/
+├── main.c           ← FreeRTOS 任务创建
+├── imu_task.c       ← 读 QMI8658A → 调 fc_update()
+├── comm_task.c      ← 串口收发，填 cmd_t，读 attitude_t
+└── dshot.c          ← 将 motor_cmd_t 转为 DSHOT300 波形
 ```
 
 ---
 
-## 6. 资源占用
+## 6. 资源占用估算
 
-| 任务 | 栈大小 |
-|------|--------|
-| IMU Task | 256 words |
-| AHRS Task | 512 words |
-| PID Task | 256 words |
-| DSHOT Task | 256 words |
-| MAG Task | 256 words |
-| COMM Task | 512 words |
-| **合计** | **~2048 words = 8KB** |
+飞控核心本身无任务，资源由外部平台决定。典型配置：
 
-FreeRTOS heap 配置 12KB，8KB 任务栈 + Queue 开销，余量充足。
+| 模块 | RAM 占用 |
+|------|----------|
+| Madgwick 状态（四元数） | 16 bytes |
+| PID 状态（6个控制器） | ~144 bytes |
+| 总计 | < 200 bytes |
 
----
-
-## 7. 硬件引脚分配
-
-| 功能 | 外设 | 引脚 |
-|------|------|------|
-| QMI8658A | I2C1 | PB6(SCL) / PB7(SDA) |
-| QMI8658A DRDY | EXTI | PB8 |
-| QMC7983 | I2C1（共享） | PB6 / PB7 |
-| DSHOT M1~M4 | TIM1 CH1~CH4 | PA8/PA9/PA10/PA11 |
-| 上位机串口 | USART2 | PA2(TX) / PA3(RX) |
-| Debug printf | USART1 | PA9(TX) |
+飞控核心无动态内存分配，全部静态存储。
